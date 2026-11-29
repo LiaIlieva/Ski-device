@@ -1,117 +1,91 @@
-# SmartSki — Intelligent Ski Safety & Collision Prevention System
+# Ski Safety: фърмуер за носимото устройство (STM32C031K6)
 
-## Overview
+**Статус:** компилира се без предупреждения (~16.7 KB / 32 KB flash). Чистата логика (UBX, AT парсер,
+протокол, скорост, падане, вибрация) минава host тестове. **Не е тестван на реален хардуер.**
+BSP, I2C, UART, PWM, BMI270, GNSS настройката и RAK машината на състоянията нямат автоматични тестове.
 
-SmartSki is an IoT-based ski safety system designed to improve skier safety through real-time telemetry collection, speed monitoring, collision-risk prediction, and emergency notifications.
+## 1. Какво прави кодът
+| Функция | Къде се изпълнява |
+|---|---|
+| Позиция, скорост, курс (MAX-M10S, UBX NAV-PVT, 5 Hz) | устройство |
+| Предупреждение за превишена скорост (>60 km/h за 2 s) | **устройство, без мрежа** |
+| Удар (>=4 g) и възможно падане (удар + 3 s покой), 100 Hz | устройство -> сървър |
+| Телеметрия на 10 s; извънредна при събитие (мин. 7.5 s между пакети) | устройство -> сървър |
+| Тревоги за сблъсък, лавина, време; промяна на лимита | сървър -> устройство |
+| Вибрационни шаблони с приоритет | устройство |
+| Самовъзстановяване (GNSS, LoRa, IMU, I2C, watchdog) | устройство |
+| Анализ на сблъсъци, регистър на нарушения, база данни | **backend (не е в този проект)** |
 
-The system combines wearable embedded devices, a LoRaWAN communication infrastructure, and a centralized application backend to monitor skier movement and identify potentially dangerous situations.
+## 2. Структура
+    config/       настройки (app_config.h), примерни LoRa ключове
+    bsp/          хардуерен слой: clock, GPIO, UART, I2C, PWM, watchdog; board.h = пинове
+    drivers/      gnss + ubx, bmi270, rak3172 + rak_parse
+    app/          protocol, safety, haptics (чиста логика), app.c (свързва всичко), main.c
+    startup/      векторна таблица и linker script
+    server/       ChirpStack кодек
+    tests/        host тестове
+    third_party/  CMSIS (ST, Arm) и конфигурацията на BMI270 (Bosch), с лицензите им
 
-Its primary objective is to provide timely safety warnings while minimizing wearable hardware complexity, power consumption, infrastructure costs, and communication latency.
+Зависимости: app -> drivers -> bsp. Праговете се менят само в config/app_config.h.
+Главният цикъл е кооперативен, без RTOS. Блокират: стартът, преконфигурирането на GNSS (>=100 ms,
+само ако няма данни) и повторната инициализация на IMU (~1 s на 30 s, само при повреда).
+Тогава входящ LoRa ред може да се изгуби.
 
-## Key Features
+## 3. Хардуерни условия (без тях кодът няма да работи)
+Кодът е за КОРИГИРАНАТА схема, не за тази на снимката:
+1. Захранване на MCU (VDD/VSS) с 100 nF + 4.7 uF; 100 nF на NRST.
+2. Всички кондензатори паралелно към GND, не последователно.
+3. 4.7k pull-up на SDA и SCL към 3.3V.
+4. GNSS VCC към 3.3V; PA14 към CN1 (SWCLK), а не към RESET_N. Изведете и NRST.
+5. Батерия: BAT (пинове 2,3) заедно към +, другият извод към GND.
+6. USB VBUS -> BQ24074 IN; OUT -> TPS62840; без AMS1117. L1 = 2.2 uH, VSET = 267k.
+7. USB D+/D- не се свързват към STM32C031 (няма USB).
+8. Мотор: 100k от gate към GND, диод паралелно на мотора.
+Останалите резистори и кондензатори са описани в прегледа на схемата.
 
-- **Real-Time Speed Monitoring:** Collects GNSS-based velocity data to identify potentially dangerous skiing speeds.
-- **Collision-Risk Prediction:** Analyzes the relative positions, velocities, and movement directions of nearby skiers to estimate collision risk.
-- **Wearable Warning System:** Delivers alerts to skiers through vibration motors integrated into their wearable devices.
-- **Environmental Safety Alerts:** Distributes weather-related and avalanche warnings obtained from external monitoring systems.
-- **Centralized Event Logging:** Records detected safety incidents and relevant telemetry for subsequent analysis.
-- **Scalable Communication Infrastructure:** Uses LoRaWAN connectivity and strategically deployed gateways to provide coverage across ski-resort areas.
+**Ограничения на тази платка:** няма измерване на напрежението на батерията, четене на CHG/PGOOD,
+бутон или LED. INT1 е свързан, но не се ползва. Затова кодът не отчита заряд на батерията.
 
-## System Architecture
+## 4. Build, тестове, програмиране
+    sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi make stlink-tools
+    make test        # изисква и gcc за компютъра
+    make             # build/fw.bin
+    make flash       # ST-Link: SWDIO, SWCLK, GND, 3V3 reference, NRST
+Ако st-flash не разпознае чипа, ползвайте STM32CubeProgrammer с build/fw.bin на адрес 0x08000000.
 
-SmartSki follows a distributed IoT architecture consisting of three primary layers.
+LoRa ключове (еднократно): копирайте config/lora_credentials.example.h като lora_credentials.h,
+попълнете JoinEUI и AppKey и изпълнете `make PROVISION=1 && make flash`. DevEUI е на модула
+(`AT+DEVEUI=?`). Ключовете остават в модула и във flash на MCU, докато не качите build без PROVISION.
 
-### 1. Wearable Device Layer
+## 5. ChirpStack
+EU868, LoRaWAN версия според RUI3 фърмуера на вашия модул (проверете с `AT+VER=?`; не приемайте
+наготово 1.0.4), OTAA, **Class C** включен в device profile, кодек: server/chirpstack_codec.js.
+Gateway-ят трябва да поддържа DR5. Протоколът е описан в app/protocol.h.
+Backend трябва да подава `issued_unix`, да не трупа стари downlink-ове и да маха дубликати по seq
+и флагове. Флагът fall се повтаря в 3 пакета: това е ЕДНО събитие. seq превърта на 255.
+Проверката за възраст ползва GPS time-of-week: около седмичното превъртане (неделя 00:00 GPS)
+валидна тревога може да бъде отхвърлена. Без GNSS fix възрастта не се проверява.
+Лимит, зададен със set_limit, се губи при рестарт, а set_limit няма проверка за възраст.
 
-Each skier carries a compact embedded device responsible for collecting movement data, transmitting telemetry, and receiving safety notifications.
+## 6. Важно ограничение: сблъсъци
+Това **не е система за предотвратяване на сблъсъци в реално време** и не трябва да се представя така.
+- 16 B на DR5 са ~72 ms ефир. При 1% duty cycle минимумът е ~7.2 s между пакетите; тук са 10 s.
+- При 60 km/h скиорът изминава ~167 m за 10 s.
+- Downlink капацитетът на gateway е ограничен и споделен, а доставката не е гарантирана.
+- DR5 има по-малък обхват от по-бавните DR: направете измервания по пистите.
+Реалистично за хакатона: предупреждения за зони, лавини, време и статистика за риск, плюс локалното
+предупреждение за скорост. За сблъсъци трябва директна радиовръзка с ниско закъснение между
+устройствата (и/или UWB), с отделен анализ. Санкции не бива да се налагат само по тези данни.
+„Падане“ е евристика, не медицински или спасителен сигнал.
 
-**Hardware components:**
-
-| Component | Selected Hardware | Purpose |
-|---|---|---|
-| Microcontroller | STM32C031K6 | Main processing and control |
-| GNSS | u-blox MAX-M10S | Position, velocity and time |
-| IMU | Bosch BMI270 | Acceleration and angular velocity |
-| LoRaWAN Module | RAK3172-T | Wireless communication |
-| Vibration Motor | Precision Microdrives 310-101 | Haptic warnings |
-| Motor Driver | AO3400A MOSFET | Motor control |
-| Battery Management | TI BQ24074 | Li-ion battery charging |
-| Voltage Regulator | TI TPS62840 | Power regulation |
-
-The STM32 coordinates sensor acquisition, telemetry processing, packet construction, radio communication, and local alert execution.
-
-### 2. Communication Infrastructure
-
-The communication layer uses a LoRaWAN Star-of-Stars topology.
-
-- **End Devices:** Wearable units transmitting skier telemetry.
-- **LoRaWAN Gateways:** Receive wireless packets and forward them through IP backhaul.
-- **Network Server:** Manages device communication, packet validation, deduplication, and network-level operations.
-- **IP Backhaul:** Connects gateways to the central infrastructure through Ethernet, fiber, or cellular connectivity.
-
-Multiple gateways can receive the same transmission, improving reception reliability and coverage.
-
-### 3. Application and Backend Layer
-
-The backend is responsible for system-level intelligence and safety analysis.
-
-Its responsibilities include:
-
-- Processing incoming telemetry.
-- Monitoring individual skier speeds.
-- Comparing the movement of nearby skiers.
-- Predicting potentially dangerous interactions.
-- Generating and distributing safety notifications.
-- Processing environmental alerts.
-- Storing telemetry and detected incidents.
-
-Collision-risk prediction is performed centrally by the application backend rather than independently by each wearable device.
-
-## Collision-Risk Detection
-
-The system evaluates the movement of multiple skiers to identify potentially dangerous interactions.
-
-The prediction process considers:
-
-1. Current geographical positions.
-2. Velocity and direction of movement.
-3. Relative distance between skiers.
-4. Predicted future positions.
-5. Estimated time until potential intersection.
-
-When a potentially dangerous situation is identified, the backend generates a warning and sends it through the LoRaWAN infrastructure to the relevant wearable devices.
-
-The receiving device activates its vibration motor to notify the skier.
-
-## Data Flow
-
-**Telemetry uplink:**
-
-Wearable Sensors → STM32 → LoRaWAN Module → Gateway → Network Server → Application Backend → Database
-
-**Safety notification downlink:**
-
-Application Backend → Network Server → Gateway → LoRaWAN → Wearable Device → Vibration Alert
-
-## Software Architecture
-
-The software is divided into three main development areas.
-
-### Embedded Firmware
-
-Responsible for hardware interaction and wearable-device functionality.
-
-Planned modules:
-
-- GNSS driver
-- IMU driver
-- LoRaWAN communication interface
-- Sensor data processing
-- Telemetry packet encoder/decoder
-- Alert manager
-- Vibration motor driver
-- Power management
-
-### Backend
-
-Responsible for centralized processing and
+## 7. Bring-up по стъпки
+1. Без модули под напрежение, ако е възможно: проверете за късо; захранете с токоограничен източник; 3.3 V.
+2. ST-Link вижда MCU; моторът мълчи при старт.
+3. IMU: ако FLAG_IMU_FAULT е вдигнат, проверете pull-up и I2C с логически анализатор (адрес 0x68).
+4. GNSS навън: UART на 38400, UBX NAV-PVT на 5 Hz.
+5. LoRa: слушайте UART 115200; вижте +EVT:JOINED. Сравнете реалния формат на downlink реда с
+   drivers/rak_parse.c, защото различните версии на RUI3 може да се различават.
+6. Две кратки вибрации = успешен join. Пратете тестова тревога от ChirpStack.
+7. Измерете тока и пада на 3.3 V при едновременно LoRa предаване и мотор.
+8. Калибрирайте праговете за удар/падане и настройте GNSS dynModel с реални записи.
+   Никога не тествайте с умишлени падания или сблъсъци на хора.
